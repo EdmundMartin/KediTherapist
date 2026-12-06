@@ -1,0 +1,14 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.idea/
+.env
+*.tmp
+
+# Built datasets, tokenizers, checkpoints, logs, and release exports
+/data/
+/checkpoints/
+/logs/
+/release/

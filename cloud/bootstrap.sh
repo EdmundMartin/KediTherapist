@@ -30,7 +30,7 @@ EOF
   curl -fsS -X POST "https://api.runpod.io/graphql?api_key=${RUNPOD_API_KEY:-}" -H "Content-Type: application/json" \
       -d "{\"query\": \"mutation { podTerminate(input: {podId: \\\"${RUNPOD_POD_ID:-}\\\"}) }\"}" | tee /dev/stderr \
       | grep -q '"errors"' && log "GraphQL terminate returned errors" || { sleep 60; log "terminate requested"; }
-  curl -fsS -X DELETE "https://rest.runpod.io/v1/pods/${RUNPOD_POD_ID:-}" -H "Authorization: Bearer ${RUNPOD_API_KEY:-}" \
+  curl -fsS -X DELETE "https://api.runpod.io/v2/pods/${RUNPOD_POD_ID:-}" -H "Authorization: Bearer ${RUNPOD_API_KEY:-}" \
     || log "REST terminate failed too: stop it with cloud.py terminate"
 }
 

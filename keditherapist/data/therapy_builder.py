@@ -53,6 +53,7 @@ class TherapyCorpusConfig:
     ebook_dir: str = DEFAULT_EBOOK_DIR
     out_dir: str = "data/therapy_mix"
     vocab_size: int = 32768
+    fineweb_epochs: int = 1
     ebook_epochs: int = 4
     seed: int = 42
     val_fineweb_shards: int = 1
@@ -376,7 +377,8 @@ def build_therapy_dataset(cfg: TherapyCorpusConfig) -> Dict[str, object]:
     print("=" * 76)
     print("KediTherapist Local Therapy Dataset Builder")
     print("=" * 76)
-    print(f"fineWebTherapy shards : {len(fw_train_shards)} train ({total_fw_train_rows:,} rows), "
+    print(f"fineWebTherapy shards : {len(fw_train_shards)} train ({total_fw_train_rows:,} rows, "
+          f"train epochs: {cfg.fineweb_epochs}x), "
           f"{len(fw_val_shards)} val" + (" [single-shard 5% doc split]" if single_shard_mode else ""))
     print(f"eBookClean books      : {len(ebook_train_books)} train, {len(ebook_val_books)} val "
           f"(train epochs: {cfg.ebook_epochs}x)")
@@ -502,16 +504,17 @@ def build_therapy_dataset(cfg: TherapyCorpusConfig) -> Dict[str, object]:
         flush=True,
     )
 
-    # 4. Stream fineWebTherapy (1 epoch, deduplicated) and interleave eBookClean epochs evenly
+    # 4. Stream fineWebTherapy (cfg.fineweb_epochs epochs, deduplicated within each epoch, freshly shuffled
+    #    on epochs > 1) and interleave eBookClean epochs evenly across the full fineWeb stream
     train_t0 = time.time()
-    seen_train_ids: Set[int] = set()
-    seen_train_texts: Set[int] = set()
+    total_fw_rows_all_epochs = total_fw_train_rows * max(1, cfg.fineweb_epochs)
 
     fw_docs_scanned = 0
     fw_docs_kept = 0
     fw_dupes_skipped = 0
     fw_val_leaks_skipped = 0
     fw_train_tokens = 0
+    fw_unique_train_tokens = 0
 
     ebook_cursor = 0
     ebook_tokens_written = 0
@@ -533,7 +536,7 @@ def build_therapy_dataset(cfg: TherapyCorpusConfig) -> Dict[str, object]:
 
         # Interleave proportional slice of multi-epoch eBookClean tokens
         if fw_since_interleave >= cfg.interleave_chunk_tokens and ebook_cursor < ebook_total_tokens:
-            progress = min(1.0, fw_docs_scanned / max(1, total_fw_train_rows))
+            progress = min(1.0, fw_docs_scanned / max(1, total_fw_rows_all_epochs))
             target_pos = int(round(progress * ebook_total_tokens))
             if target_pos > ebook_cursor:
                 slice_arr = ebook_all_tokens[ebook_cursor:target_pos]
@@ -546,7 +549,7 @@ def build_therapy_dataset(cfg: TherapyCorpusConfig) -> Dict[str, object]:
         if total_so_far - last_log_tokens >= 25_000_000:
             last_log_tokens = total_so_far
             elapsed = max(1e-3, time.time() - train_t0)
-            pct = 100.0 * fw_docs_scanned / max(1, total_fw_train_rows)
+            pct = 100.0 * fw_docs_scanned / max(1, total_fw_rows_all_epochs)
             print(
                 f"  [Train] {pct:5.1f}% rows | total {total_so_far / 1e6:6.1f}M tok "
                 f"(fineWeb {fw_train_tokens / 1e6:6.1f}M, eBook {ebook_tokens_written / 1e6:4.1f}M) "
@@ -558,33 +561,55 @@ def build_therapy_dataset(cfg: TherapyCorpusConfig) -> Dict[str, object]:
     train_bin_final = out / "train.bin"
 
     with open(train_bin_tmp, "wb") as f_train:
-        for shard_idx, shard_path in enumerate(fw_train_shards):
-            for doc_id, text in _iter_parquet_docs([shard_path], min_doc_chars=cfg.min_doc_chars):
-                fw_docs_scanned += 1
-                if single_shard_mode and (_hash64(doc_id or text) % 20 == 0):
-                    continue
+        for fw_epoch in range(max(1, cfg.fineweb_epochs)):
+            seen_train_ids: Set[int] = set()
+            seen_train_texts: Set[int] = set()
+            epoch_shards = list(fw_train_shards)
+            epoch_rng = random.Random(cfg.seed + 2027 * fw_epoch)
+            if fw_epoch > 0:
+                epoch_rng.shuffle(epoch_shards)
+                print(
+                    f"[Train] Starting fineWebTherapy epoch {fw_epoch + 1}/{cfg.fineweb_epochs} "
+                    f"(freshly shuffled shard & batch order)",
+                    flush=True,
+                )
 
-                id_h = _hash64(doc_id) if doc_id else None
-                txt_h = _hash64(_normalize_for_hash(text))
+            tokens_before_epoch = fw_train_tokens
+            for shard_path in epoch_shards:
+                for doc_id, text in _iter_parquet_docs([shard_path], min_doc_chars=cfg.min_doc_chars):
+                    fw_docs_scanned += 1
+                    if single_shard_mode and (_hash64(doc_id or text) % 20 == 0):
+                        continue
 
-                if (id_h is not None and id_h in val_id_hashes) or (txt_h in val_text_hashes):
-                    fw_val_leaks_skipped += 1
-                    continue
-                if (id_h is not None and id_h in seen_train_ids) or (txt_h in seen_train_texts):
-                    fw_dupes_skipped += 1
-                    continue
+                    id_h = _hash64(doc_id) if doc_id else None
+                    txt_h = _hash64(_normalize_for_hash(text))
 
-                if id_h is not None:
-                    seen_train_ids.add(id_h)
-                seen_train_texts.add(txt_h)
-                fw_docs_kept += 1
-                batch_texts.append(text)
+                    if (id_h is not None and id_h in val_id_hashes) or (txt_h in val_text_hashes):
+                        fw_val_leaks_skipped += 1
+                        continue
+                    if (id_h is not None and id_h in seen_train_ids) or (txt_h in seen_train_texts):
+                        fw_dupes_skipped += 1
+                        continue
 
-                if len(batch_texts) >= cfg.batch_docs:
-                    _flush_fineweb_batch(f_train)
+                    if id_h is not None:
+                        seen_train_ids.add(id_h)
+                    seen_train_texts.add(txt_h)
+                    fw_docs_kept += 1
+                    batch_texts.append(text)
 
-        # Flush remaining fineWebTherapy batch and any remaining eBookClean tokens
-        _flush_fineweb_batch(f_train)
+                    if len(batch_texts) >= cfg.batch_docs:
+                        if fw_epoch > 0:
+                            epoch_rng.shuffle(batch_texts)
+                        _flush_fineweb_batch(f_train)
+
+            # Flush end-of-epoch fineWebTherapy tail before moving to next epoch
+            if fw_epoch > 0 and batch_texts:
+                epoch_rng.shuffle(batch_texts)
+            _flush_fineweb_batch(f_train)
+            if fw_epoch == 0:
+                fw_unique_train_tokens = fw_train_tokens - tokens_before_epoch
+
+        # Flush any remaining eBookClean tokens
         if ebook_cursor < ebook_total_tokens:
             rem = ebook_all_tokens[ebook_cursor:]
             f_train.write(rem.tobytes())
@@ -607,7 +632,7 @@ def build_therapy_dataset(cfg: TherapyCorpusConfig) -> Dict[str, object]:
             "ebook_clean": ebook_tokens_written,
         },
         "fineweb_therapy": {
-            "epochs": 1,
+            "epochs": cfg.fineweb_epochs,
             "train_shards": [str(p) for p in fw_train_shards],
             "val_shards": [str(p) for p in fw_val_shards],
             "single_shard_mode": single_shard_mode,
@@ -615,6 +640,7 @@ def build_therapy_dataset(cfg: TherapyCorpusConfig) -> Dict[str, object]:
             "docs_kept": fw_docs_kept,
             "dupes_skipped": fw_dupes_skipped,
             "val_leaks_skipped": fw_val_leaks_skipped,
+            "unique_train_tokens": fw_unique_train_tokens,
             "train_tokens": fw_train_tokens,
             "val_tokens": int(len(val_fw_arr)),
         },
@@ -643,7 +669,7 @@ def build_therapy_dataset(cfg: TherapyCorpusConfig) -> Dict[str, object]:
     print("=" * 76)
     print(f"[Done] Built therapy dataset in {elapsed_total / 60:.1f} min -> {out}")
     print(f"  train.bin             : {total_train_tokens:,} tokens ({total_train_tokens * 2 / 1e9:.2f} GB)")
-    print(f"    fineWebTherapy (1x) : {fw_train_tokens:,} tokens ({fw_share:.1f}%, {fw_docs_kept:,} unique docs)")
+    print(f"    fineWebTherapy ({cfg.fineweb_epochs}x) : {fw_train_tokens:,} tokens ({fw_share:.1f}%, {fw_docs_kept:,} kept doc-passes)")
     print(f"    eBookClean ({cfg.ebook_epochs}x)     : {ebook_tokens_written:,} tokens ({eb_share:.1f}%, "
           f"{ebook_unique_tokens:,} unique x {cfg.ebook_epochs})")
     print(f"  val_fineweb_therapy   : {len(val_fw_arr):,} tokens")

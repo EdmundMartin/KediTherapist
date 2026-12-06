@@ -38,11 +38,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-API = "https://rest.runpod.io/v1"
+API = "https://api.runpod.io/v2"
 DEFAULT_REPO_URL = "https://github.com/EdmundMartin/KediTherapist.git"
 DEFAULT_IMAGE = "pytorch/pytorch:2.9.1-cuda12.8-cudnn9-devel"
 DEFAULT_RUNS_REPO = "edededdy/keditherapist-runs"
-CUDA_VERSIONS = ["13.0", "12.9", "12.8", "12.7", "12.6", "12.5", "12.4", "12.3", "12.2", "12.1", "12.0", "11.8"]  # API enum
+CUDA_VERSIONS = ["13.0", "12.9", "12.8", "12.7", "12.6", "12.5", "12.4", "12.3", "12.2", "12.1", "12.0", "11.8"]
 LAUNCHES = Path("checkpoints/cloud_launches.jsonl")  # local record of what was launched (checkpoints/ is gitignored)
 
 
@@ -163,8 +163,8 @@ def cmd_push_data(a) -> None:
     print("done")
 
 
-def build_launch_body(a, ref: str, repo_url: str, raw_url: str) -> tuple[dict, dict]:
-    """Build `(pod_request_body, redacted_display_body)` for RunPod `/pods`."""
+def build_launch_body(a, ref: str, repo_url: str, raw_url: str, gpu_id: str | None = None) -> tuple[dict, dict]:
+    """Build `(pod_request_body, redacted_display_body)` for RunPod REST API v2 (`POST /v2/pods`)."""
     if not a.command and not (a.data_repo and a.data_name and a.train_args):
         raise SystemExit("give --data-repo, --data-name and --train-args (a training run), or --command")
     env = {
@@ -184,42 +184,64 @@ def build_launch_body(a, ref: str, repo_url: str, raw_url: str) -> tuple[dict, d
         "(command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl)) && "
         f"curl -fsSL {raw_url}/{ref}/cloud/bootstrap.sh -o /tmp/bootstrap.sh && bash /tmp/bootstrap.sh"
     )
+    selected_gpu = gpu_id or (a.gpu[0] if isinstance(a.gpu, list) else a.gpu)
+    gpu_cfg: dict = {"id": selected_gpu, "count": 1}
+    if a.min_cuda:
+        gpu_cfg["minCudaVersion"] = a.min_cuda
+
     body: dict = {
         "name": f"keditherapist-{a.run}",
-        "imageName": a.image,
-        "cloudType": a.cloud,
-        "gpuTypeIds": a.gpu,
-        "gpuCount": 1,
-        "containerDiskInGb": a.disk,
-        "volumeInGb": 0,
-        "interruptible": a.spot,
-        # hosts whose driver can run the image's CUDA; any older one fails at the first CUDA call
-        "allowedCudaVersions": [v for v in CUDA_VERSIONS if float(v) >= float(a.min_cuda)],
-        "dockerEntrypoint": ["bash", "-lc"],
-        "dockerStartCmd": [start],
+        "image": a.image,
+        "cloud": a.cloud,
+        "disk": a.disk,
+        "gpu": gpu_cfg,
+        "entrypoint": ["bash", "-lc"],
+        "cmd": [start],
         "env": env,
     }
-    # some Community hosts upload at ~2 Mbit/s, too slow to sync a checkpoint every --sync-minutes
-    if a.min_upload:
-        body["minUploadMbps"] = a.min_upload
-    if a.min_download:
-        body["minDownloadMbps"] = a.min_download
+    if getattr(a, "data_centers", None):
+        body["dataCenterIds"] = a.data_centers
     shown = {**body, "env": {**env, "HF_TOKEN": "<KT_HF_TOKEN>"}}
     return body, shown
+
+
+def _list_pods() -> list[dict]:
+    res = runpod("GET", "/pods")
+    if isinstance(res, dict):
+        return list(res.get("pods") or [])
+    return list(res or [])
 
 
 def cmd_launch(a) -> None:
     ref = pushed_commit(a.allow_dirty, a.dry_run)
     repo_url, raw_url = resolve_repo_urls(a.repo_url)
-    body, shown = build_launch_body(a, ref=ref, repo_url=repo_url, raw_url=raw_url)
+    gpu_choices = a.gpu if isinstance(a.gpu, list) else [a.gpu]
+    body, shown = build_launch_body(a, ref=ref, repo_url=repo_url, raw_url=raw_url, gpu_id=gpu_choices[0])
     if a.dry_run:
         print(json.dumps(shown, indent=2))
         return
-    body["env"]["HF_TOKEN"] = hf_token()
+    token = hf_token()
     from huggingface_hub import HfApi
 
     HfApi().create_repo(a.runs_repo, private=True, exist_ok=True)
-    pod = runpod("POST", "/pods", body)
+
+    pod = None
+    last_err = None
+    for gpu_id in gpu_choices:
+        body, shown = build_launch_body(a, ref=ref, repo_url=repo_url, raw_url=raw_url, gpu_id=gpu_id)
+        body["env"]["HF_TOKEN"] = token
+        try:
+            pod = runpod("POST", "/pods", body)
+            break
+        except SystemExit as e:
+            last_err = e
+            if len(gpu_choices) > 1:
+                print(f"GPU '{gpu_id}' unavailable ({e}); trying next GPU...", flush=True)
+    if pod is None:
+        raise last_err or SystemExit("Failed to launch pod")
+
+    gpu_name = (pod.get("gpu") or {}).get("id") or (pod.get("gpu") or {}).get("displayName") or gpu_choices[0]
+    cost = pod.get("cost") if pod.get("cost") is not None else pod.get("costPerHr", "?")
     LAUNCHES.parent.mkdir(exist_ok=True)
     with LAUNCHES.open("a", encoding="utf-8") as f:
         f.write(
@@ -228,30 +250,27 @@ def cmd_launch(a) -> None:
                     "pod": pod.get("id"),
                     "run": a.run,
                     "ref": ref,
-                    "gpu": (pod.get("gpu") or {}).get("displayName"),
-                    "cost_per_hr": pod.get("costPerHr"),
+                    "gpu": gpu_name,
+                    "cost_per_hr": cost,
                     "request": shown,
                 }
             )
             + "\n"
         )
-    print(
-        f"launched pod {pod.get('id')} for run {a.run} at {ref[:8]}: "
-        f"{(pod.get('gpu') or {}).get('displayName', a.gpu)}, ${pod.get('costPerHr', '?')}/hr"
-    )
+    print(f"launched pod {pod.get('id')} for run {a.run} at {ref[:8]}: {gpu_name}, ${cost}/hr")
     print(f"  checkpoints + logs sync to https://huggingface.co/{a.runs_repo}/tree/main/{a.run} every {a.sync_minutes} min")
     print(f"  follow: python cloud.py logs {a.run}   |   stop: python cloud.py terminate {pod.get('id')}")
 
 
 def cmd_list(_a) -> None:
-    pods = runpod("GET", "/pods")
+    pods = _list_pods()
     if not pods:
         print("no pods")
     for p in pods:
-        print(
-            f"{p['id']:16s} {p.get('desiredStatus', '?'):10s} {p.get('name', ''):32s} "
-            f"{(p.get('gpu') or {}).get('displayName', ''):24s} ${p.get('costPerHr', '?')}/hr"
-        )
+        status = p.get("status") or p.get("desiredStatus", "?")
+        gpu_name = (p.get("gpu") or {}).get("id") or (p.get("gpu") or {}).get("displayName", "")
+        cost = p.get("cost") if p.get("cost") is not None else p.get("costPerHr", "?")
+        print(f"{p['id']:16s} {status:12s} {p.get('name', ''):32s} {gpu_name:24s} ${cost}/hr")
 
 
 def cmd_terminate(a) -> None:
@@ -309,7 +328,7 @@ def cmd_watch(a) -> None:
     print(f"watching pod {a.pod} (run {a.run}); checking every {a.every} min, grace {a.grace} min after the end")
     while True:
         try:
-            if not any(p["id"] == a.pod for p in runpod("GET", "/pods")):
+            if not any(p["id"] == a.pod for p in _list_pods()):
                 print(f"pod {a.pod} is gone" + (" (deleted itself)" if ended else ""))
                 return
             if ended is None and _run_finished(a.run, a.runs_repo):
@@ -393,7 +412,6 @@ def main() -> None:
     p.add_argument("--repo-url", default=None, help="GitHub repo URL to clone on the pod (default: git origin or KT_REPO_URL)")
     p.add_argument("--gpu", nargs="+", default=["NVIDIA GeForce RTX 4090"], help="RunPod GPU type ids, in priority order")
     p.add_argument("--cloud", choices=["COMMUNITY", "SECURE"], default="SECURE")
-    p.add_argument("--spot", action="store_true", help="interruptible (cheaper; resumes from the last sync if killed)")
     p.add_argument("--image", default=DEFAULT_IMAGE)
     p.add_argument(
         "--min-cuda",
@@ -402,8 +420,7 @@ def main() -> None:
         help="only hosts whose driver supports at least this CUDA (match the image's)",
     )
     p.add_argument("--disk", type=int, default=60, help="container disk in GB (dataset + checkpoints)")
-    p.add_argument("--min-upload", type=int, default=0, help="only hosts with at least this upload speed, Mbit/s")
-    p.add_argument("--min-download", type=int, default=0, help="only hosts with at least this download speed, Mbit/s")
+    p.add_argument("--data-centers", nargs="+", default=None, help="optional preferred RunPod data center IDs (e.g. US-TX-3)")
     p.add_argument("--runs-repo", default=DEFAULT_RUNS_REPO)
     p.add_argument("--sync-minutes", type=int, default=30)
     p.add_argument("--max-hours", type=float, default=48, help="safety limit; training saves and stops, the pod ends")

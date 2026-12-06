@@ -224,6 +224,31 @@ def test_therapy_builder_single_epoch_fineweb_and_multi_epoch_ebooks(tmp_path: P
     assert (out_dir / "val_ebook_clean.bin").exists()
     assert (out_dir / "tokenizer.json").exists()
 
+    # Also verify fineweb_epochs=2 duplicates exactly 2x unique fineWeb docs with zero val leakage
+    out_dir_2x = tmp_path / "built_data_2x"
+    cfg_2x = TherapyCorpusConfig(
+        fineweb_dir=str(tmp_path / "fineWebTherapy"),
+        ebook_dir=str(tmp_path / "eBookClean"),
+        out_dir=str(out_dir_2x),
+        vocab_size=512,
+        fineweb_epochs=2,
+        ebook_epochs=4,
+        tokenizer_path=str(out_dir / "tokenizer.json"),
+        val_fineweb_shards=1,
+        val_fineweb_tokens=50_000,
+        ebook_val_fraction=0.2,
+        interleave_chunk_tokens=100,
+        seed=42,
+    )
+    meta_2x = build_therapy_dataset(cfg_2x)
+    assert meta_2x["fineweb_therapy"]["epochs"] == 2
+    assert meta_2x["fineweb_therapy"]["docs_kept"] == 50
+    assert meta_2x["fineweb_therapy"]["dupes_skipped"] == 10
+    assert meta_2x["fineweb_therapy"]["val_leaks_skipped"] == 4
+    assert meta_2x["fineweb_therapy"]["train_tokens"] == meta["fineweb_therapy"]["train_tokens"] * 2
+    assert meta_2x["ebook_clean"]["total_train_tokens"] == meta["ebook_clean"]["total_train_tokens"]
+    assert len(np.fromfile(out_dir_2x / "train.bin", dtype=np.uint16)) == meta_2x["total_train_tokens"]
+
 
 def test_trainer_resume_and_per_source_validation(tmp_path: Path):
     """Verify resuming advances unseen batches and logs per-source validation losses."""
@@ -589,7 +614,7 @@ def test_cloud_launch_dry_run_and_bootstrap_script(tmp_path):
         os.environ.pop("KT_TEST_FOO", None)
         os.environ.pop("KT_TEST_QUOTED", None)
 
-    # 4. RunPod launch request payload + HF_TOKEN redaction
+    # 4. RunPod REST API v2 launch request payload + HF_TOKEN redaction
     args = argparse.Namespace(
         run="llama_gqa_micro_therapy",
         data_repo="edededdy/keditherapist-data-therapy-mix",
@@ -598,12 +623,10 @@ def test_cloud_launch_dry_run_and_bootstrap_script(tmp_path):
         command=None,
         gpu=["NVIDIA GeForce RTX 4090"],
         cloud="SECURE",
-        spot=True,
         image=cloud.DEFAULT_IMAGE,
         min_cuda="12.8",
         disk=80,
-        min_upload=50,
-        min_download=100,
+        data_centers=["US-TX-3"],
         runs_repo=cloud.DEFAULT_RUNS_REPO,
         sync_minutes=20,
         max_hours=12,
@@ -611,11 +634,13 @@ def test_cloud_launch_dry_run_and_bootstrap_script(tmp_path):
     )
     body, shown = cloud.build_launch_body(args, ref="deadbeef", repo_url=clone_url, raw_url=raw_url)
     assert body["name"] == "keditherapist-llama_gqa_micro_therapy"
-    assert body["interruptible"] is True
-    assert body["minUploadMbps"] == 50
-    assert body["minDownloadMbps"] == 100
-    assert all(float(v) >= 12.8 for v in body["allowedCudaVersions"])
-    assert "deadbeef/cloud/bootstrap.sh" in body["dockerStartCmd"][0]
+    assert body["image"] == cloud.DEFAULT_IMAGE
+    assert body["cloud"] == "SECURE"
+    assert body["disk"] == 80
+    assert body["gpu"] == {"id": "NVIDIA GeForce RTX 4090", "count": 1, "minCudaVersion": "12.8"}
+    assert body["dataCenterIds"] == ["US-TX-3"]
+    assert body["entrypoint"] == ["bash", "-lc"]
+    assert "deadbeef/cloud/bootstrap.sh" in body["cmd"][0]
     assert body["env"]["KT_AUTOTERMINATE"] == "1"
     assert "HF_TOKEN" not in body["env"]
     assert shown["env"]["HF_TOKEN"] == "<KT_HF_TOKEN>"

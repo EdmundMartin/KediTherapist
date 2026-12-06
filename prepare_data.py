@@ -47,10 +47,16 @@ def main() -> None:
     )
     parser.add_argument("--vocab-size", type=int, default=32768, help="BPE tokenizer vocabulary size.")
     parser.add_argument(
+        "--fineweb-epochs",
+        type=int,
+        default=1,
+        help="Number of deduplicated epochs of fineWebTherapy (freshly shuffled on epochs > 1).",
+    )
+    parser.add_argument(
         "--ebook-epochs",
         type=int,
         default=4,
-        help="Number of epochs to run eBookClean (interleaved across 1 epoch of fineWebTherapy).",
+        help="Number of epochs to run eBookClean (interleaved evenly across fineWebTherapy).",
     )
     parser.add_argument(
         "--tokenizer-path",
@@ -96,6 +102,7 @@ def main() -> None:
         ebook_dir=args.ebook_dir,
         out_dir=args.out_dir,
         vocab_size=args.vocab_size,
+        fineweb_epochs=args.fineweb_epochs,
         ebook_epochs=args.ebook_epochs,
         seed=args.seed,
         val_fineweb_shards=args.val_fineweb_shards,
